@@ -57,8 +57,8 @@ function writePng(file, size, pixel) {
   fs.writeFileSync(file, png);
 }
 
-const BRAND = [122, 16, 32];
-const CREAM = [255, 248, 240];
+const BRAND = [158, 27, 50];
+const CREAM = [255, 251, 247];
 const GOLD = [201, 162, 39];
 
 function iconPixel(x, y, size) {
@@ -77,7 +77,7 @@ function iconPixel(x, y, size) {
     return CREAM;
   }
   if (d < r) return GOLD;
-  return BRAND;
+  return CREAM;
 }
 
 const dir = path.join(__dirname, '..', 'assets');

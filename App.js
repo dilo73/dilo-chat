@@ -2,10 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
-  FlatList,
+  Image,
   KeyboardAvoidingView,
   Linking,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -20,8 +19,11 @@ import { Ionicons } from '@expo/vector-icons';
 import { StatusBar } from 'expo-status-bar';
 import * as Location from 'expo-location';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { FirebaseRecaptchaVerifierModal } from 'expo-firebase-recaptcha';
 import {
+  FIREBASE_CONFIG,
   FIREBASE_CONNECTED,
+  PHONE_AUTH_ENABLED,
   isValidPkMobile,
   normalizePhone,
   sendOtp,
@@ -32,28 +34,33 @@ import {
   CATEGORIES,
   ORDER_STEPS,
   PAYMENT_METHODS,
+  PHOTOS,
   areaById,
   deliveryFee,
   distanceKm,
   etaMinutes,
+  itemPhoto,
   newId,
   rs,
   seedMenu,
   seedShops,
+  shopPhoto,
 } from './lib/data';
+import { pushAll, subscribeCloud, syncDiff } from './lib/cloud';
 
+// Light theme: white/cream surfaces, deep-red brand accents, gold highlights.
 const C = {
-  brand: '#7A1020',
-  brandDark: '#5C0B18',
+  brand: '#9E1B32',
+  brandDark: '#7A1020',
   gold: '#C9A227',
-  cream: '#FFF8F0',
+  cream: '#FFFBF7',
   card: '#FFFFFF',
   ink: '#2B1A1E',
   muted: '#8A7378',
   line: '#F0E2DC',
   green: '#1E7A46',
   red: '#C0392B',
-  chip: '#FBEFEA',
+  chip: '#FDF1EA',
 };
 
 const DB_KEY = 'layyah-food-db-v1';
@@ -68,6 +75,7 @@ function freshDb() {
     addresses: {}, // phone -> [{id,label,text,areaId}]
     supportNumber: '',
     supportMessages: [],
+    demoRemoved: false,
   };
 }
 
@@ -225,7 +233,7 @@ function AuthScreen({ db, setDb, onLogin }) {
         id: newId('shop'), ownerPhone: fullPhone, name: shopName.trim(),
         category: shopCat, areaId: shopArea,
         address: shopAddress.trim() || areaById(shopArea).name,
-        rating: 5.0, open: true, minOrder: 200, radiusKm: 8, verified: false,
+        rating: 5.0, open: true, minOrder: 200, baseFee: 100, radiusKm: 8, verified: false,
         tagline: 'New shop on Layyah Food Delivery',
       };
       next.shops = [...db.shops, shop];
@@ -263,9 +271,9 @@ function AuthScreen({ db, setDb, onLogin }) {
               />
               <Btn title={busy ? 'Sending…' : 'Send OTP code'} onPress={requestCode} disabled={busy} icon="chatbubble-ellipses-outline" />
               <Text style={s.modeNote}>
-                {FIREBASE_CONNECTED
+                {PHONE_AUTH_ENABLED
                   ? 'Real SMS OTP via Firebase'
-                  : 'Demo mode: OTP code is shown on screen (Firebase SMS not connected yet)'}
+                  : 'Demo mode: OTP code is shown on screen (real SMS starts after Firebase Phone sign-in is enabled)'}
               </Text>
             </>
           )}
@@ -350,18 +358,19 @@ function AuthScreen({ db, setDb, onLogin }) {
 // ───────────────────────────── Customer ─────────────────────────────
 
 function ShopCard({ shop, km, isFav, onPress, onFav }) {
-  const fee = deliveryFee(km);
+  const fee = deliveryFee(shop.baseFee, km);
   const eta = etaMinutes(km);
   const tooFar = km > (shop.radiusKm || 8);
   return (
     <Pressable onPress={onPress} style={[s.shopCard, (!shop.open || tooFar) && { opacity: 0.65 }]}>
-      <View style={s.shopThumb}>
-        <Ionicons name={CATEGORIES.find((c) => c.id === shop.category)?.icon || 'restaurant-outline'} size={30} color="#fff" />
-      </View>
+      <Image source={{ uri: shopPhoto(shop) }} style={s.shopThumb} resizeMode="cover" />
       <View style={{ flex: 1 }}>
         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
           <Text style={s.shopName} numberOfLines={1}>{shop.name}</Text>
           {shop.verified ? <Ionicons name="shield-checkmark" size={15} color={C.green} style={{ marginLeft: 5 }} /> : null}
+          {shop.demo ? (
+            <View style={s.demoBadge}><Text style={s.demoBadgeText}>DEMO</Text></View>
+          ) : null}
         </View>
         <Text style={s.shopTag} numberOfLines={1}>{shop.tagline}</Text>
         <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 4, flexWrap: 'wrap' }}>
@@ -379,7 +388,7 @@ function ShopCard({ shop, km, isFav, onPress, onFav }) {
   );
 }
 
-function CustomerHome({ db, user, custArea, setCustArea, openShop, toggleFav }) {
+function CustomerHome({ db, user, custArea, setCustArea, openShop, toggleFav, cloudOk }) {
   const [cat, setCat] = useState('all');
   const [query, setQuery] = useState('');
   const [gpsBusy, setGpsBusy] = useState(false);
@@ -416,20 +425,37 @@ function CustomerHome({ db, user, custArea, setCustArea, openShop, toggleFav }) 
     .map((sh) => ({ shop: sh, km: distanceKm(myArea, areaById(sh.areaId)) }))
     .sort((a, b) => a.km - b.km);
 
+  const hasDemo = db.shops.some((sh) => sh.demo);
   return (
     <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 110 }}>
       <View style={s.hero}>
-        <Text style={s.heroTitle}>Assalamualaikum, {user.name.split(' ')[0]}</Text>
-        <Text style={s.heroSub}>What would you like today?</Text>
-        <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 10 }}>
-          <Ionicons name="location" size={16} color={C.gold} />
-          <Text style={{ color: '#fff', marginLeft: 4, fontWeight: '700' }}>{myArea.name}</Text>
-          <Pressable onPress={useGps} style={s.gpsBtn}>
-            {gpsBusy ? <ActivityIndicator size="small" color="#fff" /> : <Ionicons name="navigate" size={13} color="#fff" />}
-            <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700', marginLeft: 4 }}>Use GPS</Text>
-          </Pressable>
+        <Image source={{ uri: PHOTOS.hero }} style={s.heroImg} resizeMode="cover" />
+        <View style={s.heroOverlay}>
+          <Text style={s.heroTitle}>Assalamualaikum, {user.name.split(' ')[0]}</Text>
+          <Text style={s.heroSub}>Fresh food from Layyah's own shops, delivered to your door.</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 10 }}>
+            <Ionicons name="location" size={16} color={C.brand} />
+            <Text style={{ color: C.ink, marginLeft: 4, fontWeight: '800' }}>{myArea.name}</Text>
+            <Pressable onPress={useGps} style={s.gpsBtn}>
+              {gpsBusy ? <ActivityIndicator size="small" color={C.brand} /> : <Ionicons name="navigate" size={13} color={C.brand} />}
+              <Text style={{ color: C.brand, fontSize: 12, fontWeight: '800', marginLeft: 4 }}>Use GPS</Text>
+            </Pressable>
+          </View>
         </View>
       </View>
+
+      {!cloudOk ? (
+        <View style={s.warnBanner}>
+          <Ionicons name="cloud-offline-outline" size={16} color="#8A6D1F" />
+          <Text style={s.warnText}>Cloud sync is off right now — the app is working on this phone only. Orders will sync when the connection is fixed.</Text>
+        </View>
+      ) : null}
+      {hasDemo ? (
+        <View style={s.demoBanner}>
+          <Ionicons name="flask-outline" size={16} color={C.brand} />
+          <Text style={s.demoBannerText}>Shops marked DEMO are test shops so you can try the full order flow. Real shops appear here as they register.</Text>
+        </View>
+      ) : null}
 
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginVertical: 12 }}>
         {AREAS.map((a) => (
@@ -448,12 +474,18 @@ function CustomerHome({ db, user, custArea, setCustArea, openShop, toggleFav }) 
         />
       </View>
 
-      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginVertical: 12 }}>
-        <Chip title="All" active={cat === 'all'} onPress={() => setCat('all')} />
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginVertical: 12 }}>
+        <Pressable onPress={() => setCat('all')} style={[s.catCard, cat === 'all' && s.catCardActive]}>
+          <Image source={{ uri: PHOTOS.hero }} style={s.catImg} resizeMode="cover" />
+          <Text style={s.catLabel}>All</Text>
+        </Pressable>
         {CATEGORIES.map((c) => (
-          <Chip key={c.id} title={c.name} icon={c.icon} active={cat === c.id} onPress={() => setCat(c.id)} />
+          <Pressable key={c.id} onPress={() => setCat(c.id)} style={[s.catCard, cat === c.id && s.catCardActive]}>
+            <Image source={{ uri: c.photo }} style={s.catImg} resizeMode="cover" />
+            <Text style={s.catLabel}>{c.name}</Text>
+          </Pressable>
         ))}
-      </View>
+      </ScrollView>
 
       {favs.length > 0 && cat === 'all' && !query ? (
         <Text style={s.section}>Your favourites</Text>
@@ -478,7 +510,7 @@ function CustomerHome({ db, user, custArea, setCustArea, openShop, toggleFav }) 
 
 function ShopDetail({ db, shop, custArea, cart, setCart, goBack, goCart }) {
   const km = distanceKm(areaById(custArea), areaById(shop.areaId));
-  const fee = deliveryFee(km);
+  const fee = deliveryFee(shop.baseFee, km);
   const items = db.menu.filter((i) => i.shopId === shop.id);
   const count = Object.values(cart).reduce((a, b) => a + b, 0);
   const subtotal = items.reduce((sum, i) => sum + (cart[i.id] || 0) * i.price, 0);
@@ -499,12 +531,15 @@ function ShopDetail({ db, shop, custArea, cart, setCart, goBack, goCart }) {
           <Text style={{ color: C.brand, fontWeight: '700', marginLeft: 4 }}>Back</Text>
         </Pressable>
         <View style={s.hero}>
-          <Text style={s.heroTitle}>{shop.name}</Text>
-          <Text style={s.heroSub}>{shop.tagline}</Text>
-          <Text style={[s.heroSub, { marginTop: 6 }]}>
-            {shop.address}  •  {km.toFixed(1)} km  •  {etaMinutes(km)} min  •  Delivery {rs(fee)}
-          </Text>
-          <Text style={s.heroSub}>Minimum order {rs(shop.minOrder)}  •  {shop.open ? 'Open now' : 'Closed'}</Text>
+          <Image source={{ uri: shopPhoto(shop) }} style={s.heroImg} resizeMode="cover" />
+          <View style={s.heroOverlay}>
+            <Text style={s.heroTitle}>{shop.name}</Text>
+            <Text style={s.heroSub}>{shop.tagline}</Text>
+            <Text style={[s.heroSub, { marginTop: 6 }]}>
+              {shop.address}  •  {km.toFixed(1)} km  •  {etaMinutes(km)} min  •  Delivery {rs(fee)}
+            </Text>
+            <Text style={s.heroSub}>Minimum order {rs(shop.minOrder)}  •  {shop.open ? 'Open now' : 'Closed'}{shop.demo ? '  •  Demo shop (test)' : ''}</Text>
+          </View>
         </View>
         <Text style={s.section}>Menu</Text>
         {items.length === 0 ? (
@@ -512,6 +547,7 @@ function ShopDetail({ db, shop, custArea, cart, setCart, goBack, goCart }) {
         ) : (
           items.map((item) => (
             <View key={item.id} style={s.menuRow}>
+              <Image source={{ uri: itemPhoto(item) }} style={s.menuThumb} resizeMode="cover" />
               <View style={{ flex: 1 }}>
                 <Text style={s.menuName}>{item.name}{item.popular ? '  ★' : ''}</Text>
                 <Text style={s.shopTag}>{item.desc}</Text>
@@ -546,7 +582,7 @@ function Checkout({ db, user, shop, custArea, cart, setCart, placeOrder, goBack 
   const [note, setNote] = useState('');
   const saved = db.addresses[user.phone] || [];
   const km = distanceKm(areaById(custArea), areaById(shop.areaId));
-  const fee = deliveryFee(km);
+  const fee = deliveryFee(shop.baseFee, km);
   const lines = db.menu
     .filter((i) => i.shopId === shop.id && cart[i.id])
     .map((i) => ({ item: i, qty: cart[i.id] }));
@@ -860,6 +896,15 @@ function ShopMenu({ db, user, setDb }) {
             if (!isNaN(v)) setDb({ ...db, shops: db.shops.map((sh) => (sh.id === shop.id ? { ...sh, radiusKm: v } : sh)) });
           }}
         />
+        <Field
+          label="Base delivery fee (Rs, covers first 2 km)"
+          keyboardType="number-pad"
+          value={String(shop.baseFee || 100)}
+          onChangeText={(t) => {
+            const v = parseInt(t, 10);
+            if (!isNaN(v)) setDb({ ...db, shops: db.shops.map((sh) => (sh.id === shop.id ? { ...sh, baseFee: v } : sh)) });
+          }}
+        />
       </View>
     </ScrollView>
   );
@@ -965,12 +1010,36 @@ function RiderHome({ db, user, setDb, updateOrder }) {
 
 // ───────────────────────────── Profile & Support ─────────────────────────────
 
-function ProfileScreen({ db, user, setDb, logout }) {
+function ProfileScreen({ db, user, setDb, logout, cloudOk }) {
   const [addrLabel, setAddrLabel] = useState('Home');
   const [addrText, setAddrText] = useState('');
   const [supportMsg, setSupportMsg] = useState('');
+  const [supportNum, setSupportNum] = useState(db.supportNumber || '');
   const saved = db.addresses[user.phone] || [];
-  const isOwner = user.role === 'shop' || user.role === 'customer' || user.role === 'rider';
+  const demoShops = db.shops.filter((sh) => sh.demo);
+
+  function removeDemoData() {
+    Alert.alert(
+      'Remove demo data?',
+      'This deletes the ' + demoShops.length + ' demo shops and their menus. Real shops and orders stay.',
+      [
+        { text: 'Cancel' },
+        {
+          text: 'Remove',
+          style: 'destructive',
+          onPress: () => {
+            const demoIds = demoShops.map((sh) => sh.id);
+            setDb({
+              ...db,
+              shops: db.shops.filter((sh) => !sh.demo),
+              menu: db.menu.filter((i) => !demoIds.includes(i.shopId)),
+              demoRemoved: true,
+            });
+          },
+        },
+      ]
+    );
+  }
 
   function addAddress() {
     if (!addrText.trim()) return Alert.alert('Address required', 'Enter the address text.');
@@ -1047,9 +1116,44 @@ function ProfileScreen({ db, user, setDb, logout }) {
         <Btn title="Send message" icon="send-outline" onPress={sendSupport} />
       </View>
 
+      <Text style={s.section}>Owner tools</Text>
+      <View style={s.card}>
+        <Text style={[s.meta, { marginBottom: 10 }]}>
+          Cloud sync: {cloudOk ? 'Connected (Firebase)' : 'Off — working on this phone only'}
+        </Text>
+        <Field label="Support phone / WhatsApp number" placeholder="0300 1234567" keyboardType="phone-pad" value={supportNum} onChangeText={setSupportNum} />
+        <Btn
+          title="Save support number"
+          icon="call-outline"
+          onPress={() => {
+            setDb({ ...db, supportNumber: normalizePhone(supportNum) });
+            Alert.alert('Saved', 'Customers will now see Call / WhatsApp support buttons.');
+          }}
+        />
+        {demoShops.length > 0 ? (
+          <Btn title={'Remove demo shops (' + demoShops.length + ')'} icon="trash-outline" onPress={removeDemoData} style={{ marginTop: 10, backgroundColor: C.red }} />
+        ) : null}
+      </View>
+
+      <Text style={s.section}>Support inbox</Text>
+      {db.supportMessages.length === 0 ? (
+        <Empty icon="mail-open-outline" title="No messages" sub="Customer support messages will appear here." />
+      ) : (
+        db.supportMessages.slice().reverse().map((m) => (
+          <View key={m.id} style={s.card}>
+            <Text style={{ fontWeight: '800', color: C.ink }}>{m.name}  •  {m.phone}</Text>
+            <Text style={[s.meta, { marginTop: 2 }]}>{new Date(m.at).toLocaleString()}</Text>
+            <Text style={{ color: C.ink, marginTop: 6 }}>{m.message}</Text>
+            <Pressable onPress={() => Linking.openURL('https://wa.me/' + String(m.phone).replace(/[^0-9]/g, ''))} style={{ marginTop: 8 }}>
+              <Text style={{ color: C.green, fontWeight: '800' }}>Reply on WhatsApp</Text>
+            </Pressable>
+          </View>
+        ))
+      )}
+
       <Btn title="Logout" icon="log-out-outline" onPress={logout} style={{ marginTop: 20, backgroundColor: C.ink }} />
       <Text style={[s.meta, { textAlign: 'center', marginTop: 14 }]}>
-        Layyah Food Delivery v1.0  •  {FIREBASE_CONNECTED ? 'Firebase SMS OTP connected' : 'Demo OTP mode — Firebase not connected yet'}
+        Layyah Food Delivery v1.0  •  {PHONE_AUTH_ENABLED ? 'Real SMS OTP via Firebase' : 'Demo OTP mode — real SMS starts after Firebase Phone sign-in is enabled'}
       </Text>
     </ScrollView>
   );
@@ -1066,22 +1170,60 @@ export default function App() {
   const [cartShopId, setCartShopId] = useState(null);
   const [checkout, setCheckout] = useState(false);
   const [custArea, setCustArea] = useState('layyah-city');
+  const [cloudOk, setCloudOk] = useState(true);
+  const dbRef = useRef(null);
+  const recaptchaRef = useRef(null);
+  const cloudSeededRef = useRef(false);
 
   useEffect(() => {
     (async () => {
       const loaded = await loadDb();
+      dbRef.current = loaded;
       setDbState(loaded);
       const sess = await AsyncStorage.getItem('layyah-session');
       if (sess && loaded.users[sess]) {
         setSessionPhone(sess);
         setCustArea(loaded.users[sess].areaId || 'layyah-city');
       }
+      // Cloud sync: Firestore snapshots update shared data; local-only
+      // fields (favourites, addresses) are preserved.
+      const unsub = subscribeCloud(
+        (partial) => {
+          setCloudOk(true);
+          const cur = dbRef.current;
+          if (!cur) return;
+          const next = { ...cur, ...partial };
+          if (partial.users) next.users = { ...cur.users, ...partial.users };
+          // First cloud contact with an empty cloud: seed demo shops up so
+          // every phone sees the same starting point.
+          if (
+            !cloudSeededRef.current &&
+            partial.shops &&
+            partial.shops.length === 0 &&
+            cur.shops.length > 0 &&
+            !cur.demoRemoved
+          ) {
+            cloudSeededRef.current = true;
+            pushAll(cur);
+            return;
+          }
+          if (partial.shops && partial.shops.length > 0) cloudSeededRef.current = true;
+          dbRef.current = next;
+          setDbState(next);
+          saveDb(next);
+        },
+        () => setCloudOk(false)
+      );
+      return unsub;
     })();
   }, []);
 
   function setDb(next) {
+    const prev = dbRef.current;
+    dbRef.current = next;
     setDbState(next);
     saveDb(next);
+    if (prev) syncDiff(prev, next);
   }
 
   const user = sessionPhone && db ? db.users[sessionPhone] : null;
@@ -1178,6 +1320,16 @@ export default function App() {
       <SafeAreaProvider>
         <SafeAreaView style={s.root}>
           <StatusBar style="dark" />
+          {PHONE_AUTH_ENABLED ? (
+            <FirebaseRecaptchaVerifierModal
+              ref={(r) => {
+                recaptchaRef.current = r;
+                global.__recaptchaVerifier = r;
+              }}
+              firebaseConfig={FIREBASE_CONFIG}
+              attemptInvisibleVerification
+            />
+          ) : null}
           <AuthScreen db={db} setDb={setDb} onLogin={onLogin} />
         </SafeAreaView>
       </SafeAreaProvider>
@@ -1227,7 +1379,7 @@ export default function App() {
               goBack={() => setOpenShopId(null)} goCart={() => setCheckout(true)}
             />
           ) : tab === 'profile' ? (
-            <ProfileScreen db={db} user={user} setDb={setDb} logout={logout} />
+            <ProfileScreen db={db} user={user} setDb={setDb} logout={logout} cloudOk={cloudOk} />
           ) : user.role === 'shop' && tab === 'menu' ? (
             <ShopMenu db={db} user={user} setDb={setDb} />
           ) : user.role === 'shop' ? (
@@ -1239,7 +1391,7 @@ export default function App() {
           ) : (
             <CustomerHome
               db={db} user={user} custArea={custArea} setCustArea={setCustArea}
-              openShop={openShop} toggleFav={toggleFav}
+              openShop={openShop} toggleFav={toggleFav} cloudOk={cloudOk}
             />
           )}
         </View>
@@ -1264,10 +1416,10 @@ const s = StyleSheet.create({
   root: { flex: 1, backgroundColor: C.cream },
   header: {
     flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 12,
-    backgroundColor: C.brand,
+    backgroundColor: '#FFFFFF', borderBottomWidth: 1, borderBottomColor: C.line,
   },
-  headerTitle: { color: '#fff', fontSize: 19, fontWeight: '900' },
-  headerSub: { color: '#F3D9DE', fontSize: 12, marginTop: 2 },
+  headerTitle: { color: C.brand, fontSize: 19, fontWeight: '900' },
+  headerSub: { color: C.muted, fontSize: 12, marginTop: 2 },
   authWrap: { padding: 20, paddingBottom: 40, alignItems: 'stretch' },
   logoBadge: {
     alignSelf: 'center', width: 84, height: 84, borderRadius: 42, backgroundColor: C.brand,
@@ -1309,13 +1461,41 @@ const s = StyleSheet.create({
   demoLabel: { color: '#8A6D1F', fontSize: 12, fontWeight: '700' },
   demoCode: { color: C.ink, fontSize: 28, fontWeight: '900', letterSpacing: 4, marginTop: 2 },
   footNote: { textAlign: 'center', color: C.muted, fontSize: 12, marginTop: 6 },
-  hero: { backgroundColor: C.brand, borderRadius: 20, padding: 18, borderWidth: 1.5, borderColor: C.gold },
-  heroTitle: { color: '#fff', fontSize: 21, fontWeight: '900' },
-  heroSub: { color: '#F3D9DE', fontSize: 13, marginTop: 3 },
-  gpsBtn: {
-    flexDirection: 'row', alignItems: 'center', backgroundColor: 'rgba(255,255,255,0.18)',
-    borderRadius: 999, paddingHorizontal: 10, paddingVertical: 5, marginLeft: 10,
+  hero: {
+    backgroundColor: '#FFFFFF', borderRadius: 20, overflow: 'hidden',
+    borderWidth: 1, borderColor: C.line,
   },
+  heroImg: { width: '100%', height: 150 },
+  heroOverlay: { padding: 16, backgroundColor: '#FFFFFF' },
+  heroTitle: { color: C.ink, fontSize: 20, fontWeight: '900' },
+  heroSub: { color: C.muted, fontSize: 13, marginTop: 3 },
+  gpsBtn: {
+    flexDirection: 'row', alignItems: 'center', backgroundColor: C.chip,
+    borderRadius: 999, paddingHorizontal: 10, paddingVertical: 5, marginLeft: 10,
+    borderWidth: 1, borderColor: C.line,
+  },
+  catCard: {
+    width: 92, marginRight: 10, backgroundColor: '#fff', borderRadius: 16,
+    borderWidth: 1, borderColor: C.line, overflow: 'hidden', alignItems: 'center',
+  },
+  catCardActive: { borderColor: C.brand, borderWidth: 2 },
+  catImg: { width: '100%', height: 58 },
+  catLabel: { fontSize: 12, fontWeight: '800', color: C.ink, paddingVertical: 7 },
+  demoBadge: {
+    backgroundColor: '#FFF3D6', borderWidth: 1, borderColor: C.gold, borderRadius: 6,
+    paddingHorizontal: 5, paddingVertical: 1, marginLeft: 6,
+  },
+  demoBadgeText: { fontSize: 9, fontWeight: '900', color: '#8A6D1F' },
+  demoBanner: {
+    flexDirection: 'row', alignItems: 'center', backgroundColor: '#FFF8E6',
+    borderWidth: 1, borderColor: C.gold, borderRadius: 14, padding: 10, marginTop: 12,
+  },
+  demoBannerText: { flex: 1, marginLeft: 8, color: '#7A5C14', fontSize: 12 },
+  warnBanner: {
+    flexDirection: 'row', alignItems: 'center', backgroundColor: '#FFF3D6',
+    borderWidth: 1, borderColor: C.gold, borderRadius: 14, padding: 10, marginTop: 12,
+  },
+  warnText: { flex: 1, marginLeft: 8, color: '#7A5C14', fontSize: 12 },
   searchBox: {
     flexDirection: 'row', alignItems: 'center', backgroundColor: '#fff', borderRadius: 14,
     borderWidth: 1, borderColor: C.line, paddingHorizontal: 12, paddingVertical: 10,
@@ -1326,8 +1506,10 @@ const s = StyleSheet.create({
     borderWidth: 1, borderColor: C.line, alignItems: 'center',
   },
   shopThumb: {
-    width: 58, height: 58, borderRadius: 14, backgroundColor: C.brand,
-    alignItems: 'center', justifyContent: 'center', marginRight: 12,
+    width: 72, height: 72, borderRadius: 14, backgroundColor: C.chip, marginRight: 12,
+  },
+  menuThumb: {
+    width: 62, height: 62, borderRadius: 12, backgroundColor: C.chip, marginRight: 12,
   },
   shopName: { fontSize: 15, fontWeight: '800', color: C.ink, flexShrink: 1 },
   shopTag: { color: C.muted, fontSize: 12, marginTop: 2 },
